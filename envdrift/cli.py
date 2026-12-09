@@ -12,7 +12,14 @@ from . import __version__
 from .analyzer import analyze_project
 from .config import load_config
 from .dotenv import append_missing_keys
-from .formatters import format_github, format_json, format_sarif, format_text
+from .formatters import (
+    format_diff_table,
+    format_github,
+    format_json,
+    format_markdown,
+    format_sarif,
+    format_text,
+)
 from .scanner import scan_directory
 
 _STARTER_CONFIG = """# envdrift configuration
@@ -66,6 +73,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
             print(output)
     elif args.format == "sarif":
         print(format_sarif(report))
+    elif args.format == "markdown":
+        print(format_markdown(report))
     else:
         print(format_text(report))
 
@@ -91,6 +100,44 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
     for ref in refs:
         print(f"{ref.key}\t{ref.path}:{ref.line}")
+    return 0
+
+
+def _cmd_diff(args: argparse.Namespace) -> int:
+    root = Path(args.path).resolve()
+    cfg = load_config(root)
+
+    env_path = _resolve_optional_path(root, args.env, cfg.env_file)
+    example_path = _resolve_optional_path(root, args.example, cfg.example_file)
+    ignore_keys = cfg.ignore_keys | _parse_ignore(args.ignore)
+    resolved_env = env_path or (root / ".env")
+
+    report = analyze_project(
+        root=root,
+        env_path=env_path,
+        example_path=example_path,
+        ignore_keys=ignore_keys,
+        ignore_paths=cfg.ignore_paths,
+        check_unused=False,
+    )
+
+    if args.format == "json":
+        example_set = set(report.example_keys)
+        env_set = set(report.env_keys)
+        all_keys = sorted(example_set | env_set | set(report.code_references.keys()))
+        rows = [
+            {
+                "key": key,
+                "in_example": key in example_set,
+                "in_env": (key in env_set) if resolved_env.exists() else None,
+                "code_references": len(report.code_references.get(key, [])),
+            }
+            for key in all_keys
+        ]
+        print(json.dumps(rows, indent=2))
+        return 0
+
+    print(format_diff_table(report, env_exists=resolved_env.exists()))
     return 0
 
 
@@ -175,7 +222,7 @@ def build_parser() -> argparse.ArgumentParser:
     check_p.add_argument("--strict", action="store_true", help="Exit with code 1 on warnings too.")
     check_p.add_argument(
         "--format",
-        choices=("text", "json", "github", "sarif"),
+        choices=("text", "json", "github", "sarif", "markdown"),
         default="text",
         help="Output format.",
     )
@@ -185,6 +232,17 @@ def build_parser() -> argparse.ArgumentParser:
     scan_p.add_argument("path", nargs="?", default=".", help="Project root directory.")
     scan_p.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
     scan_p.set_defaults(func=_cmd_scan)
+
+    diff_p = subparsers.add_parser(
+        "diff",
+        help="Compare environment keys across .env.example, .env, and code.",
+    )
+    diff_p.add_argument("path", nargs="?", default=".", help="Project root directory.")
+    diff_p.add_argument("--env", help="Path to .env file.")
+    diff_p.add_argument("--example", help="Path to .env.example file.")
+    diff_p.add_argument("--ignore", help="Comma-separated list of variable names to ignore.")
+    diff_p.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
+    diff_p.set_defaults(func=_cmd_diff)
 
     sync_p = subparsers.add_parser("sync", help="Append undocumented code keys to .env.example.")
     sync_p.add_argument("path", nargs="?", default=".", help="Project root directory.")

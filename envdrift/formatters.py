@@ -62,6 +62,34 @@ def format_github(report: AnalysisReport) -> str:
     return "\n".join(lines)
 
 
+def format_markdown(report: AnalysisReport) -> str:
+    """Format an AnalysisReport as a Markdown summary suitable for PR comments."""
+    if not report.findings:
+        return (
+            "### envdrift: OK\n\n"
+            f"No drift detected ({len(report.example_keys)} example keys, "
+            f"{len(report.code_references)} referenced in code)."
+        )
+
+    lines = [
+        f"### envdrift: {report.error_count} error(s), {report.warning_count} warning(s)",
+        "",
+        "| Severity | Rule | Key | Location | Details |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for finding in report.findings:
+        loc = (
+            f"`{finding.path}:{finding.line}`"
+            if finding.path and finding.line
+            else (f"`{finding.path}`" if finding.path else "-")
+        )
+        msg = finding.message.replace("|", "\\|")
+        lines.append(
+            f"| {finding.severity} | `{finding.code}` | `{finding.key}` | {loc} | {msg} |"
+        )
+    return "\n".join(lines)
+
+
 def format_sarif(report: AnalysisReport) -> str:
     """Format an AnalysisReport as SARIF 2.1.0 for code scanning."""
     results: list[dict[str, object]] = []
@@ -108,3 +136,27 @@ def format_sarif(report: AnalysisReport) -> str:
         ],
     }
     return json.dumps(sarif, indent=2)
+
+
+def format_diff_table(report: AnalysisReport, env_exists: bool) -> str:
+    """Format a presence matrix comparing .env.example, .env, and code references."""
+    example_set = set(report.example_keys)
+    env_set = set(report.env_keys)
+    all_keys = sorted(example_set | env_set | set(report.code_references.keys()))
+
+    if not all_keys:
+        return "No environment variables found across .env.example, .env, or code."
+
+    key_width = max(len("KEY"), max(len(k) for k in all_keys))
+    header = f"{'KEY':<{key_width}}  EXAMPLE  ENV      CODE"
+    sep = f"{'-' * key_width}  -------  -------  ----"
+    rows = [header, sep]
+
+    for key in all_keys:
+        in_example = "yes" if key in example_set else "no"
+        in_env = ("yes" if key in env_set else "no") if env_exists else "n/a"
+        ref_count = len(report.code_references.get(key, []))
+        in_code = str(ref_count) if ref_count else "0"
+        rows.append(f"{key:<{key_width}}  {in_example:<7}  {in_env:<7}  {in_code}")
+
+    return "\n".join(rows)

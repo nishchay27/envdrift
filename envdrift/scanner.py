@@ -48,6 +48,31 @@ _RUST_ENV_PATTERNS = (
     ),
     re.compile(r"""\b(?:option_env|env)!\(\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*\)"""),
 )
+_COMPOSE_INTERP_RE = re.compile(
+    r"(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*)(?:[:?\-+][^}]*)?\}"
+)
+_COMPOSE_PASSTHROUGH_RE = re.compile(
+    r"^\s*-\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:#.*)?$"
+)
+_DOCKERFILE_ARG_RE = re.compile(
+    r"^\s*ARG\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*)?$"
+)
+_DOCKER_BUILTIN_ARGS = frozenset(
+    {
+        "BUILDARCH",
+        "BUILDOS",
+        "BUILDPLATFORM",
+        "BUILDVARIANT",
+        "FTP_PROXY",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY",
+        "TARGETARCH",
+        "TARGETOS",
+        "TARGETPLATFORM",
+        "TARGETVARIANT",
+    }
+)
 _SUPPRESS_RE = re.compile(
     r"(?:#|//)\s*envdrift:\s*ignore(?:\s*=\s*([A-Za-z0-9_,\s]+))?",
     re.IGNORECASE,
@@ -221,6 +246,67 @@ def scan_rust_source(text: str, file_path: Path) -> list[EnvReference]:
     return _scan_regex_source(text, file_path, _RUST_ENV_PATTERNS)
 
 
+def scan_compose_source(text: str, file_path: Path) -> list[EnvReference]:
+    """Scan Docker Compose YAML for ${VAR} interpolations and pass-through env entries."""
+    refs: list[EnvReference] = []
+    in_environment = False
+    env_indent = 0
+
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+
+        indent = len(line) - len(line.lstrip())
+        if re.match(r"^\s*environment\s*:\s*(?:#.*)?$", line):
+            in_environment = True
+            env_indent = indent
+        elif in_environment and indent <= env_indent and not stripped.startswith("-"):
+            in_environment = False
+
+        for match in _COMPOSE_INTERP_RE.finditer(line):
+            key = match.group(1)
+            if not _is_line_suppressed(line, key):
+                refs.append(EnvReference(key=key, path=file_path, line=line_no))
+
+        if in_environment:
+            pass_match = _COMPOSE_PASSTHROUGH_RE.match(line)
+            if pass_match:
+                key = pass_match.group(1)
+                if not _is_line_suppressed(line, key):
+                    refs.append(EnvReference(key=key, path=file_path, line=line_no))
+
+    return refs
+
+
+def scan_dockerfile_source(text: str, file_path: Path) -> list[EnvReference]:
+    """Scan a Dockerfile for required ARG declarations without defaults."""
+    refs: list[EnvReference] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        match = _DOCKERFILE_ARG_RE.match(line)
+        if not match:
+            continue
+        key = match.group(1)
+        if key in _DOCKER_BUILTIN_ARGS:
+            continue
+        if not _is_line_suppressed(line, key):
+            refs.append(EnvReference(key=key, path=file_path, line=line_no))
+    return refs
+
+
+def _is_compose_file(path: Path) -> bool:
+    name = path.name.lower()
+    return (
+        name.startswith(("docker-compose", "compose"))
+        and path.suffix.lower() in {".yml", ".yaml"}
+    )
+
+
+def _is_dockerfile(path: Path) -> bool:
+    name = path.name.lower()
+    return name == "dockerfile" or name.startswith("dockerfile.") or name.endswith(".dockerfile")
+
+
 def _matches_ignored_path(rel_path: Path, ignore_paths: tuple[str, ...]) -> bool:
     posix = rel_path.as_posix()
     for pattern in ignore_paths:
@@ -253,8 +339,11 @@ def scan_directory(
             continue
 
         suffix = path.suffix.lower()
-        if suffix not in supported_exts:
+        is_compose = _is_compose_file(path)
+        is_docker = _is_dockerfile(path)
+        if suffix not in supported_exts and not is_compose and not is_docker:
             continue
+
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -266,6 +355,10 @@ def scan_directory(
             refs.extend(scan_go_source(text, rel_path))
         elif suffix == ".rs":
             refs.extend(scan_rust_source(text, rel_path))
+        elif is_compose:
+            refs.extend(scan_compose_source(text, rel_path))
+        elif is_docker:
+            refs.extend(scan_dockerfile_source(text, rel_path))
         else:
             refs.extend(scan_js_source(text, rel_path))
 

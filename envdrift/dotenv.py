@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _LINE_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+_TYPE_RE = re.compile(r"@type\s*=\s*([^\s#]+)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -18,6 +19,7 @@ class EnvEntry:
     line: int
     required: bool = True
     ignored: bool = False
+    value_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -80,12 +82,14 @@ def parse_env_text_detailed(text: str) -> ParsedEnv:
     duplicates: list[DuplicateKey] = []
     pending_optional = False
     pending_ignore = False
+    pending_type: str | None = None
 
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         stripped = raw_line.strip()
         if not stripped:
             pending_optional = False
             pending_ignore = False
+            pending_type = None
             continue
         if stripped.startswith("#"):
             lowered = stripped.lower()
@@ -95,18 +99,24 @@ def parse_env_text_detailed(text: str) -> ParsedEnv:
                 pending_optional = False
             if "envdrift: ignore" in lowered:
                 pending_ignore = True
+            type_match = _TYPE_RE.search(stripped)
+            if type_match:
+                pending_type = type_match.group(1).strip()
             continue
 
         match = _LINE_RE.match(stripped)
         if not match:
             pending_optional = False
             pending_ignore = False
+            pending_type = None
             continue
 
         key, raw_val = match.group(1), match.group(2)
         cleaned, inline_comment = _split_value_and_comment(raw_val)
         value = _unquote(cleaned)
         line_ignored = pending_ignore or ("envdrift: ignore" in inline_comment.lower())
+        inline_type_match = _TYPE_RE.search(inline_comment) if inline_comment else None
+        resolved_type = inline_type_match.group(1).strip() if inline_type_match else pending_type
 
         if key in entries:
             duplicates.append(
@@ -123,9 +133,11 @@ def parse_env_text_detailed(text: str) -> ParsedEnv:
             line=line_no,
             required=not pending_optional,
             ignored=line_ignored,
+            value_type=resolved_type,
         )
         pending_optional = False
         pending_ignore = False
+        pending_type = None
 
     return ParsedEnv(entries=entries, duplicates=duplicates)
 

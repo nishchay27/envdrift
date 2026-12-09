@@ -10,7 +10,7 @@ inputs:
     required: false
     default: "."
   format:
-    description: Output format (text, json, github, sarif).
+    description: Output format (text, json, github, sarif, markdown).
     required: false
     default: "github"
   strict:

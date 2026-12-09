@@ -4,19 +4,22 @@ Zero-dependency Python CLI and library that detects drift between `.env`, `.env.
 
 ## Features
 
-- **Polyglot static scanning**:
+- **Polyglot & container scanning**:
   - **Python** (AST-based): `os.getenv`, `os.environ[...]`, `os.environ.get`, `os.environ.pop`, `os.environ.setdefault`, and `"KEY" in os.environ`
   - **JavaScript / TypeScript**: `process.env`, `import.meta.env`, `Deno.env.get`, and `Bun.env`
   - **Go**: `os.Getenv` and `os.LookupEnv`
   - **Rust**: `std::env::var`, `std::env::var_os`, `env!`, and `option_env!`
-- **Drift & hygiene checks**:
-  - `undocumented_in_example` — variables referenced in code but missing from `.env.example`
+  - **Docker & Compose**: `Dockerfile` `ARG` declarations and Compose `${VAR}` / `environment:` pass-through entries
+- **Schema & drift checks**:
+  - `undocumented_in_example` — variables referenced in code/Compose/Dockerfiles missing from `.env.example`
   - `missing_from_env` — keys declared in `.env.example` missing from `.env`
   - `empty_in_env` — required keys with empty values in `.env`
+  - `extra_in_env` — keys in `.env` missing from `.env.example`
+  - `invalid_value_type` — `.env` values violating `# @type=...` constraints (`int`, `float`, `port`, `bool`, `url`, `enum(...)`)
   - `unused_in_code` — stale keys in `.env.example` never referenced in scanned code
   - `duplicate_key` — keys declared multiple times in `.env` or `.env.example`
   - `suspected_secret_in_example` — real-looking credentials accidentally committed to `.env.example`
-- **CI-ready outputs**: `text`, `json`, `github` workflow annotations, and `sarif` (2.1.0).
+- **CI-ready outputs**: `text`, `json`, `github` annotations, `sarif` (2.1.0), and `markdown` PR tables.
 - **Project configuration**: `.envdrift.toml` or `[tool.envdrift]` in `pyproject.toml`.
 
 ## Installation
@@ -48,7 +51,38 @@ Supported flags:
 - `--ignore KEY1,KEY2`: Comma-separated list of variable names to ignore.
 - `--no-unused`: Skip `unused_in_code` warnings.
 - `--strict`: Exit with code `1` on warnings as well as errors.
-- `--format {text,json,github,sarif}`: Output format.
+- `--format {text,json,github,sarif,markdown}`: Output format.
+
+### Compare key inventory (`diff`)
+
+```bash
+envdrift diff .
+envdrift diff . --format json
+```
+
+### Schema validation & annotations
+
+Add `# @optional` or `# @type=...` comments in `.env.example` (`int`, `float`, `port`, `bool`, `url`, `enum(a,b,c)`):
+
+```dotenv
+# @type=url
+DATABASE_URL=postgres://localhost:5432/app
+
+# @type=port
+PORT=8000
+
+# @type=enum(dev,staging,prod)
+APP_ENV=dev
+
+# @optional @type=bool
+DEBUG=false
+```
+
+Suppress specific lines in code or env files with `# envdrift: ignore` (or `// envdrift: ignore`):
+
+```python
+DEBUG_OVERRIDE = os.getenv("LOCAL_DEBUG_HOOK")  # envdrift: ignore
+```
 
 ### Configuration file
 
@@ -68,21 +102,6 @@ strict = false
 check_unused = true
 ```
 
-### Optional keys & inline suppressions
-
-Mark optional keys in `.env.example` with `# @optional`, or suppress specific lines in code or `.env.example`:
-
-```dotenv
-DATABASE_URL=postgres://localhost:5432/app
-
-# @optional
-SENTRY_DSN=
-```
-
-```python
-DEBUG_OVERRIDE = os.getenv("LOCAL_DEBUG_HOOK")  # envdrift: ignore
-```
-
 ### Scan & sync
 
 ```bash
@@ -97,7 +116,7 @@ Use `envdrift` directly in GitHub Actions:
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: nishchay27/envdrift@main
+- uses: nishchay27/envdrift@v0.3.0
   with:
     format: github
     strict: "true"
@@ -107,7 +126,7 @@ Or add it to `.pre-commit-config.yaml`:
 
 ```yaml
 - repo: https://github.com/nishchay27/envdrift
-  rev: main
+  rev: v0.3.0
   hooks:
     - id: envdrift
 ```

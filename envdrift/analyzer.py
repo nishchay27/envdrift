@@ -8,14 +8,19 @@ from pathlib import Path
 
 from .dotenv import DuplicateKey, EnvEntry, parse_env_file_detailed
 from .scanner import EnvReference, scan_directory
+from .schema import validate_value_type
 
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("GitHub token", re.compile(r"^(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})$")),
+    ("GitLab token", re.compile(r"^glpat-[A-Za-z0-9_-]{20,}$")),
     ("AWS access key", re.compile(r"^AKIA[0-9A-Z]{16}$")),
     ("Anthropic API key", re.compile(r"^sk-ant-[A-Za-z0-9_-]{16,}$")),
     ("OpenAI/Stripe-style secret key", re.compile(r"^(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}$")),
     ("Generic sk- token", re.compile(r"^sk-[A-Za-z0-9]{24,}$")),
     ("Slack token", re.compile(r"^xox[baprs]-[A-Za-z0-9-]{12,}$")),
+    ("SendGrid API key", re.compile(r"^SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}$")),
+    ("Google API key", re.compile(r"^AIza[0-9A-Za-z_-]{35}$")),
+    ("npm token", re.compile(r"^npm_[A-Za-z0-9]{30,}$")),
     ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----")),
 )
 
@@ -130,7 +135,10 @@ def analyze_project(
     inline_ignored_example = frozenset(
         key for key, entry in example_entries.items() if entry.ignored
     )
-    ignored = _BUILT_IN_IGNORED_VARS | ignore_keys | inline_ignored_example
+    inline_ignored_env = frozenset(
+        key for key, entry in env_entries.items() if entry.ignored
+    )
+    ignored = _BUILT_IN_IGNORED_VARS | ignore_keys | inline_ignored_example | inline_ignored_env
 
     refs = scan_directory(root, ignore_paths=ignore_paths)
     refs_by_key: dict[str, list[EnvReference]] = {}
@@ -185,15 +193,50 @@ def analyze_project(
                         line=entry.line,
                     )
                 )
-            elif entry.required and env_entries[key].value == "":
+                continue
+
+            env_entry = env_entries[key]
+            if env_entry.value == "":
+                if entry.required:
+                    findings.append(
+                        Finding(
+                            severity="warning",
+                            code="empty_in_env",
+                            key=key,
+                            message=f"{key} is required in {example_rel} but empty in {env_rel}.",
+                            path=env_rel,
+                            line=env_entry.line,
+                        )
+                    )
+            elif entry.value_type:
+                type_error = validate_value_type(env_entry.value, entry.value_type)
+                if type_error:
+                    findings.append(
+                        Finding(
+                            severity="error",
+                            code="invalid_value_type",
+                            key=key,
+                            message=(
+                                f"{key} in {env_rel} failed "
+                                f"@type={entry.value_type}: {type_error}."
+                            ),
+                            path=env_rel,
+                            line=env_entry.line,
+                        )
+                    )
+
+        for key, env_entry in env_entries.items():
+            if key in ignored:
+                continue
+            if key not in example_entries:
                 findings.append(
                     Finding(
                         severity="warning",
-                        code="empty_in_env",
+                        code="extra_in_env",
                         key=key,
-                        message=f"{key} is required in {example_rel} but empty in {env_rel}.",
+                        message=f"{key} is defined in {env_rel} but missing from {example_rel}.",
                         path=env_rel,
-                        line=env_entries[key].line,
+                        line=env_entry.line,
                     )
                 )
 

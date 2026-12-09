@@ -2,6 +2,17 @@
 
 All notable changes to `envdrift` are documented in this file.
 
+## [0.3.0] - 2026-12-09
+
+### Added
+- Inline schema validation in `.env.example` via `# @type=...` (`int`, `float`, `port`, `bool`, `url`, `enum(a,b,c)`), emitting `invalid_value_type` errors when `.env` violates a declared constraint.
+- Docker Compose (`docker-compose*.yml`, `compose*.yml`) scanning for `${VAR}` interpolations and `environment:` pass-through keys.
+- `Dockerfile` (`Dockerfile`, `*.Dockerfile`) scanning for required `ARG` declarations.
+- `extra_in_env` warning when `.env` contains keys missing from `.env.example`.
+- Expanded secret detection patterns (GitLab, SendGrid, Google API keys, npm tokens).
+- `envdrift diff` subcommand (`text` and `json`) showing a matrix of keys across `.env.example`, `.env`, and code.
+- `--format markdown` output for pull request comments.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

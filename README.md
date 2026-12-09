@@ -1,5 +1,9 @@
 # envdrift
 
+[![CI](https://github.com/nishchay27/envdrift/actions/workflows/ci.yml/badge.svg)](https://github.com/nishchay27/envdrift/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+
 Zero-dependency Python CLI and library that detects drift between `.env`, `.env.example`, and environment variable references across your codebase.
 
 ## Features

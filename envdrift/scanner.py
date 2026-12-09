@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import ast
-from dataclasses import dataclass
-from pathlib import Path
 import re
+from dataclasses import dataclass
+from fnmatch import fnmatch
+from pathlib import Path
 
 DEFAULT_IGNORED_DIRS = frozenset(
     {
@@ -22,6 +23,7 @@ DEFAULT_IGNORED_DIRS = frozenset(
         ".ruff_cache",
         "dist",
         "build",
+        "target",
         ".next",
         ".nuxt",
         "coverage",
@@ -33,6 +35,22 @@ _JS_ENV_PATTERNS = (
     re.compile(r"\bprocess\.env\.([A-Za-z_][A-Za-z0-9_]*)\b"),
     re.compile(r"""\bprocess\.env\[['"]([A-Za-z_][A-Za-z0-9_]*)['"]\]"""),
     re.compile(r"\bimport\.meta\.env\.([A-Za-z_][A-Za-z0-9_]*)\b"),
+    re.compile(r"""\bDeno\.env\.get\(\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]\s*\)"""),
+    re.compile(r"\bBun\.env\.([A-Za-z_][A-Za-z0-9_]*)\b"),
+    re.compile(r"""\bBun\.env\[['"]([A-Za-z_][A-Za-z0-9_]*)['"]\]"""),
+)
+_GO_ENV_PATTERNS = (
+    re.compile(r"""\bos\.(?:Getenv|LookupEnv)\(\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*\)"""),
+)
+_RUST_ENV_PATTERNS = (
+    re.compile(
+        r"""\b(?:std::)?env::(?:var|var_os)\(\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*\)"""
+    ),
+    re.compile(r"""\b(?:option_env|env)!\(\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*\)"""),
+)
+_SUPPRESS_RE = re.compile(
+    r"(?:#|//)\s*envdrift:\s*ignore(?:\s*=\s*([A-Za-z0-9_,\s]+))?",
+    re.IGNORECASE,
 )
 
 
@@ -43,6 +61,26 @@ class EnvReference:
     key: str
     path: Path
     line: int
+
+
+def _is_line_suppressed(line_text: str, key: str) -> bool:
+    match = _SUPPRESS_RE.search(line_text)
+    if not match:
+        return False
+    specific = match.group(1)
+    if not specific:
+        return True
+    ignored = {part.strip() for part in specific.split(",") if part.strip()}
+    return key in ignored
+
+
+def _filter_suppressed(refs: list[EnvReference], lines: list[str]) -> list[EnvReference]:
+    kept: list[EnvReference] = []
+    for ref in refs:
+        if 1 <= ref.line <= len(lines) and _is_line_suppressed(lines[ref.line - 1], ref.key):
+            continue
+        kept.append(ref)
+    return kept
 
 
 class _PythonEnvVisitor(ast.NodeVisitor):
@@ -94,20 +132,22 @@ class _PythonEnvVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
-        is_getenv = False
+        is_env_call = False
         if isinstance(node.func, ast.Name) and node.func.id in self.getenv_aliases:
-            is_getenv = True
+            is_env_call = True
         elif isinstance(node.func, ast.Attribute):
             if (
                 node.func.attr == "getenv"
                 and isinstance(node.func.value, ast.Name)
                 and node.func.value.id in self.os_aliases
             ):
-                is_getenv = True
-            elif node.func.attr in {"get", "pop"} and self._is_environ_expr(node.func.value):
-                is_getenv = True
+                is_env_call = True
+            elif node.func.attr in {"get", "pop", "setdefault"} and self._is_environ_expr(
+                node.func.value
+            ):
+                is_env_call = True
 
-        if is_getenv:
+        if is_env_call:
             key_node: ast.AST | None = None
             if node.args:
                 key_node = node.args[0]
@@ -127,6 +167,18 @@ class _PythonEnvVisitor(ast.NodeVisitor):
                 self._record(node.slice.value, node)
         self.generic_visit(node)
 
+    def visit_Compare(self, node: ast.Compare) -> None:
+        if (
+            isinstance(node.left, ast.Constant)
+            and isinstance(node.left.value, str)
+            and len(node.ops) == 1
+            and isinstance(node.ops[0], ast.In | ast.NotIn)
+            and len(node.comparators) == 1
+            and self._is_environ_expr(node.comparators[0])
+        ):
+            self._record(node.left.value, node)
+        self.generic_visit(node)
+
 
 def scan_python_source(text: str, file_path: Path) -> list[EnvReference]:
     """Scan a Python source string using the stdlib AST."""
@@ -136,41 +188,84 @@ def scan_python_source(text: str, file_path: Path) -> list[EnvReference]:
         return []
     visitor = _PythonEnvVisitor(file_path)
     visitor.visit(tree)
-    return visitor.references
+    return _filter_suppressed(visitor.references, text.splitlines())
+
+
+def _scan_regex_source(
+    text: str,
+    file_path: Path,
+    patterns: tuple[re.Pattern[str], ...],
+) -> list[EnvReference]:
+    refs: list[EnvReference] = []
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        for pattern in patterns:
+            for match in pattern.finditer(line):
+                key = match.group(1)
+                if not _is_line_suppressed(line, key):
+                    refs.append(EnvReference(key=key, path=file_path, line=line_no))
+    return refs
 
 
 def scan_js_source(text: str, file_path: Path) -> list[EnvReference]:
-    """Scan JavaScript/TypeScript source text for process.env / import.meta.env."""
-    refs: list[EnvReference] = []
-    for line_no, line in enumerate(text.splitlines(), start=1):
-        for pattern in _JS_ENV_PATTERNS:
-            for match in pattern.finditer(line):
-                refs.append(EnvReference(key=match.group(1), path=file_path, line=line_no))
-    return refs
+    """Scan JavaScript/TypeScript source text for env references."""
+    return _scan_regex_source(text, file_path, _JS_ENV_PATTERNS)
+
+
+def scan_go_source(text: str, file_path: Path) -> list[EnvReference]:
+    """Scan Go source text for os.Getenv / os.LookupEnv references."""
+    return _scan_regex_source(text, file_path, _GO_ENV_PATTERNS)
+
+
+def scan_rust_source(text: str, file_path: Path) -> list[EnvReference]:
+    """Scan Rust source text for std::env / env! / option_env! references."""
+    return _scan_regex_source(text, file_path, _RUST_ENV_PATTERNS)
+
+
+def _matches_ignored_path(rel_path: Path, ignore_paths: tuple[str, ...]) -> bool:
+    posix = rel_path.as_posix()
+    for pattern in ignore_paths:
+        cleaned = pattern.strip().lstrip("./")
+        if not cleaned:
+            continue
+        if posix == cleaned or posix.startswith(f"{cleaned.rstrip('/')}/"):
+            return True
+        if fnmatch(posix, cleaned):
+            return True
+    return False
 
 
 def scan_directory(
     root: Path,
     ignored_dirs: frozenset[str] = DEFAULT_IGNORED_DIRS,
+    ignore_paths: tuple[str, ...] = (),
 ) -> list[EnvReference]:
     """Recursively scan a project directory for environment variable references."""
     refs: list[EnvReference] = []
+    supported_exts = {".py", ".go", ".rs", *_JS_EXTS}
+
     for path in sorted(root.rglob("*")):
-        if any(part in ignored_dirs for part in path.relative_to(root).parts):
+        rel_path = path.relative_to(root)
+        if any(part in ignored_dirs for part in rel_path.parts):
+            continue
+        if ignore_paths and _matches_ignored_path(rel_path, ignore_paths):
             continue
         if not path.is_file():
             continue
+
         suffix = path.suffix.lower()
-        if suffix not in {".py", *_JS_EXTS}:
+        if suffix not in supported_exts:
             continue
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
 
-        rel_path = path.relative_to(root)
         if suffix == ".py":
             refs.extend(scan_python_source(text, rel_path))
+        elif suffix == ".go":
+            refs.extend(scan_go_source(text, rel_path))
+        elif suffix == ".rs":
+            refs.extend(scan_rust_source(text, rel_path))
         else:
             refs.extend(scan_js_source(text, rel_path))
 

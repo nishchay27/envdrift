@@ -1,0 +1,54 @@
+name: envdrift
+description: Detect drift between .env, .env.example, and environment variable references in code.
+branding:
+  icon: shield
+  color: green
+
+inputs:
+  path:
+    description: Project root directory to analyze.
+    required: false
+    default: "."
+  format:
+    description: Output format (text, json, github, sarif).
+    required: false
+    default: "github"
+  strict:
+    description: Fail on warnings as well as errors.
+    required: false
+    default: "false"
+  ignore:
+    description: Comma-separated variable names to ignore.
+    required: false
+    default: ""
+  no-unused:
+    description: Skip unused_in_code warnings.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Install envdrift
+      shell: bash
+      run: python -m pip install --no-cache-dir "${{ github.action_path }}"
+
+    - name: Run envdrift check
+      shell: bash
+      run: |
+        args=(check "${{ inputs.path }}" --format "${{ inputs.format }}")
+        if [ "${{ inputs.strict }}" = "true" ]; then
+          args+=(--strict)
+        fi
+        if [ "${{ inputs.no-unused }}" = "true" ]; then
+          args+=(--no-unused)
+        fi
+        if [ -n "${{ inputs.ignore }}" ]; then
+          args+=(--ignore "${{ inputs.ignore }}")
+        fi
+        envdrift "${args[@]}"

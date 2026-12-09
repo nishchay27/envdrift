@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
-import re
 
-from .dotenv import EnvEntry, parse_env_file
+from .dotenv import DuplicateKey, EnvEntry, parse_env_file_detailed
 from .scanner import EnvReference, scan_directory
 
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -77,26 +77,62 @@ def detect_secret_label(value: str) -> str | None:
     return None
 
 
+def _rel_display(path: Path, root: Path) -> str:
+    return str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
+
+
+def _duplicate_findings(
+    duplicates: list[DuplicateKey],
+    file_label: str,
+    ignored: frozenset[str],
+) -> list[Finding]:
+    items: list[Finding] = []
+    for dup in duplicates:
+        if dup.key in ignored:
+            continue
+        items.append(
+            Finding(
+                severity="warning",
+                code="duplicate_key",
+                key=dup.key,
+                message=(
+                    f"{dup.key} is defined multiple times in {file_label} "
+                    f"(first at line {dup.first_line})."
+                ),
+                path=file_label,
+                line=dup.duplicate_line,
+            )
+        )
+    return items
+
+
 def analyze_project(
     root: Path,
     env_path: Path | None = None,
     example_path: Path | None = None,
     ignore_keys: frozenset[str] = frozenset(),
+    ignore_paths: tuple[str, ...] = (),
     check_unused: bool = True,
 ) -> AnalysisReport:
     """Analyze drift between .env, .env.example, and code references under root."""
     resolved_env = env_path or (root / ".env")
     resolved_example = example_path or (root / ".env.example")
 
-    example_entries: dict[str, EnvEntry] = (
-        parse_env_file(resolved_example) if resolved_example.exists() else {}
+    example_parsed = (
+        parse_env_file_detailed(resolved_example) if resolved_example.exists() else None
     )
+    example_entries: dict[str, EnvEntry] = example_parsed.entries if example_parsed else {}
+
     env_exists = resolved_env.exists()
-    env_entries: dict[str, EnvEntry] = parse_env_file(resolved_env) if env_exists else {}
+    env_parsed = parse_env_file_detailed(resolved_env) if env_exists else None
+    env_entries: dict[str, EnvEntry] = env_parsed.entries if env_parsed else {}
 
-    refs = scan_directory(root)
-    ignored = _BUILT_IN_IGNORED_VARS | ignore_keys
+    inline_ignored_example = frozenset(
+        key for key, entry in example_entries.items() if entry.ignored
+    )
+    ignored = _BUILT_IN_IGNORED_VARS | ignore_keys | inline_ignored_example
 
+    refs = scan_directory(root, ignore_paths=ignore_paths)
     refs_by_key: dict[str, list[EnvReference]] = {}
     for ref in refs:
         if ref.key in ignored:
@@ -104,17 +140,13 @@ def analyze_project(
         refs_by_key.setdefault(ref.key, []).append(ref)
 
     findings: list[Finding] = []
+    example_rel = _rel_display(resolved_example, root)
+    env_rel = _rel_display(resolved_env, root)
 
-    example_rel = (
-        str(resolved_example.relative_to(root))
-        if resolved_example.is_relative_to(root)
-        else str(resolved_example)
-    )
-    env_rel = (
-        str(resolved_env.relative_to(root))
-        if resolved_env.is_relative_to(root)
-        else str(resolved_env)
-    )
+    if example_parsed:
+        findings.extend(_duplicate_findings(example_parsed.duplicates, example_rel, ignored))
+    if env_parsed:
+        findings.extend(_duplicate_findings(env_parsed.duplicates, env_rel, ignored))
 
     # 1. Check for real-looking secrets inside .env.example
     for key, entry in example_entries.items():
@@ -127,7 +159,10 @@ def analyze_project(
                     severity="error",
                     code="suspected_secret_in_example",
                     key=key,
-                    message=f"{key} in {example_rel} looks like a real {secret_label}; replace with a placeholder.",
+                    message=(
+                        f"{key} in {example_rel} looks like a real {secret_label}; "
+                        "replace with a placeholder."
+                    ),
                     path=example_rel,
                     line=entry.line,
                 )
@@ -191,7 +226,10 @@ def analyze_project(
                         severity="warning",
                         code="unused_in_code",
                         key=key,
-                        message=f"{key} is listed in {example_rel} but not referenced in scanned code.",
+                        message=(
+                            f"{key} is listed in {example_rel} "
+                            "but not referenced in scanned code."
+                        ),
                         path=example_rel,
                         line=entry.line,
                     )

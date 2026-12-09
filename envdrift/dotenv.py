@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
-import re
 
-_LINE_RE = re.compile(
-    r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$"
-)
+_LINE_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
 
 @dataclass(frozen=True)
@@ -19,10 +17,28 @@ class EnvEntry:
     value: str
     line: int
     required: bool = True
+    ignored: bool = False
 
 
-def _strip_inline_comment(raw_value: str) -> str:
-    """Strip unquoted inline comments from an env value."""
+@dataclass(frozen=True)
+class DuplicateKey:
+    """Represents a duplicate variable declaration in an env file."""
+
+    key: str
+    first_line: int
+    duplicate_line: int
+
+
+@dataclass(frozen=True)
+class ParsedEnv:
+    """Detailed parse result for a dotenv file."""
+
+    entries: dict[str, EnvEntry]
+    duplicates: list[DuplicateKey]
+
+
+def _split_value_and_comment(raw_value: str) -> tuple[str, str]:
+    """Split an env assignment value from an unquoted inline comment."""
     in_single = False
     in_double = False
     escaped = False
@@ -39,8 +55,8 @@ def _strip_inline_comment(raw_value: str) -> str:
             in_double = not in_double
         elif ch == "#" and not in_single and not in_double:
             if idx == 0 or raw_value[idx - 1].isspace():
-                return raw_value[:idx].rstrip()
-    return raw_value.strip()
+                return raw_value[:idx].rstrip(), raw_value[idx:]
+    return raw_value.strip(), ""
 
 
 def _unquote(value: str) -> str:
@@ -58,15 +74,18 @@ def _unquote(value: str) -> str:
     return value
 
 
-def parse_env_text(text: str) -> dict[str, EnvEntry]:
-    """Parse dotenv content into a mapping of variable name to EnvEntry."""
+def parse_env_text_detailed(text: str) -> ParsedEnv:
+    """Parse dotenv content into entries plus duplicate-key diagnostics."""
     entries: dict[str, EnvEntry] = {}
+    duplicates: list[DuplicateKey] = []
     pending_optional = False
+    pending_ignore = False
 
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         stripped = raw_line.strip()
         if not stripped:
             pending_optional = False
+            pending_ignore = False
             continue
         if stripped.startswith("#"):
             lowered = stripped.lower()
@@ -74,25 +93,51 @@ def parse_env_text(text: str) -> dict[str, EnvEntry]:
                 pending_optional = True
             elif "@required" in lowered:
                 pending_optional = False
+            if "envdrift: ignore" in lowered:
+                pending_ignore = True
             continue
 
         match = _LINE_RE.match(stripped)
         if not match:
             pending_optional = False
+            pending_ignore = False
             continue
 
         key, raw_val = match.group(1), match.group(2)
-        cleaned = _strip_inline_comment(raw_val)
+        cleaned, inline_comment = _split_value_and_comment(raw_val)
         value = _unquote(cleaned)
+        line_ignored = pending_ignore or ("envdrift: ignore" in inline_comment.lower())
+
+        if key in entries:
+            duplicates.append(
+                DuplicateKey(
+                    key=key,
+                    first_line=entries[key].line,
+                    duplicate_line=line_no,
+                )
+            )
+
         entries[key] = EnvEntry(
             key=key,
             value=value,
             line=line_no,
             required=not pending_optional,
+            ignored=line_ignored,
         )
         pending_optional = False
+        pending_ignore = False
 
-    return entries
+    return ParsedEnv(entries=entries, duplicates=duplicates)
+
+
+def parse_env_text(text: str) -> dict[str, EnvEntry]:
+    """Parse dotenv content into a mapping of variable name to EnvEntry."""
+    return parse_env_text_detailed(text).entries
+
+
+def parse_env_file_detailed(path: Path) -> ParsedEnv:
+    """Read and parse a dotenv file with duplicate diagnostics."""
+    return parse_env_text_detailed(path.read_text(encoding="utf-8"))
 
 
 def parse_env_file(path: Path) -> dict[str, EnvEntry]:
@@ -100,7 +145,11 @@ def parse_env_file(path: Path) -> dict[str, EnvEntry]:
     return parse_env_text(path.read_text(encoding="utf-8"))
 
 
-def append_missing_keys(path: Path, keys: list[str]) -> int:
+def append_missing_keys(
+    path: Path,
+    keys: list[str],
+    annotations: dict[str, list[str]] | None = None,
+) -> int:
     """Append missing keys with empty placeholders to an env template file."""
     existing = parse_env_file(path) if path.exists() else {}
     to_add = [k for k in keys if k not in existing]
@@ -112,6 +161,12 @@ def append_missing_keys(path: Path, keys: list[str]) -> int:
     if existing_text and not existing_text.endswith("\n"):
         prefix = "\n"
 
-    addition = "".join(f"{key}=\n" for key in to_add)
-    path.write_text(f"{existing_text}{prefix}{addition}", encoding="utf-8")
+    chunks: list[str] = []
+    for key in to_add:
+        if annotations and key in annotations and annotations[key]:
+            locs = ", ".join(annotations[key][:3])
+            chunks.append(f"# referenced in {locs}\n")
+        chunks.append(f"{key}=\n")
+
+    path.write_text(f"{existing_text}{prefix}{''.join(chunks)}", encoding="utf-8")
     return len(to_add)

@@ -4,57 +4,25 @@ from __future__ import annotations
 
 import argparse
 import json
-from pathlib import Path
 import sys
-from typing import Sequence
+from collections.abc import Sequence
+from pathlib import Path
 
 from . import __version__
-from .analyzer import AnalysisReport, analyze_project
+from .analyzer import analyze_project
+from .config import load_config
 from .dotenv import append_missing_keys
+from .formatters import format_github, format_json, format_sarif, format_text
 from .scanner import scan_directory
 
-
-def _format_text(report: AnalysisReport) -> str:
-    if not report.findings:
-        return (
-            f"OK: no drift detected "
-            f"({len(report.example_keys)} example keys, "
-            f"{len(report.code_references)} referenced in code)."
-        )
-
-    lines = []
-    for finding in report.findings:
-        loc = f"{finding.path}:{finding.line}" if finding.path and finding.line else (finding.path or "-")
-        lines.append(f"[{finding.severity.upper()}] {finding.code} ({loc}): {finding.message}")
-    lines.append(
-        f"\nSummary: {report.error_count} error(s), {report.warning_count} warning(s)."
-    )
-    return "\n".join(lines)
-
-
-def _format_json(report: AnalysisReport) -> str:
-    payload = {
-        "errors": report.error_count,
-        "warnings": report.warning_count,
-        "example_keys": report.example_keys,
-        "env_keys": report.env_keys,
-        "findings": [f.to_dict() for f in report.findings],
-    }
-    return json.dumps(payload, indent=2)
-
-
-def _format_github(report: AnalysisReport) -> str:
-    lines = []
-    for finding in report.findings:
-        level = "error" if finding.severity == "error" else "warning"
-        attrs = []
-        if finding.path:
-            attrs.append(f"file={finding.path}")
-        if finding.line is not None:
-            attrs.append(f"line={finding.line}")
-        attr_str = f" {','.join(attrs)}" if attrs else ""
-        lines.append(f"::{level}{attr_str}::[{finding.code}] {finding.message}")
-    return "\n".join(lines)
+_STARTER_CONFIG = """# envdrift configuration
+# env = ".env"
+# example = ".env.example"
+ignore = []
+ignore_paths = ["tests/*"]
+strict = false
+check_unused = true
+"""
 
 
 def _parse_ignore(raw: str | None) -> frozenset[str]:
@@ -63,34 +31,52 @@ def _parse_ignore(raw: str | None) -> frozenset[str]:
     return frozenset(part.strip() for part in raw.split(",") if part.strip())
 
 
+def _resolve_optional_path(root: Path, cli_val: str | None, cfg_val: str | None) -> Path | None:
+    chosen = cli_val or cfg_val
+    if not chosen:
+        return None
+    candidate = Path(chosen)
+    return candidate if candidate.is_absolute() else (root / candidate)
+
+
 def _cmd_check(args: argparse.Namespace) -> int:
     root = Path(args.path).resolve()
-    env_path = Path(args.env).resolve() if args.env else None
-    example_path = Path(args.example).resolve() if args.example else None
+    cfg = load_config(root)
+
+    env_path = _resolve_optional_path(root, args.env, cfg.env_file)
+    example_path = _resolve_optional_path(root, args.example, cfg.example_file)
+    ignore_keys = cfg.ignore_keys | _parse_ignore(args.ignore)
+    check_unused = False if args.no_unused else cfg.check_unused
+    strict = bool(args.strict or cfg.strict)
 
     report = analyze_project(
         root=root,
         env_path=env_path,
         example_path=example_path,
-        ignore_keys=_parse_ignore(args.ignore),
-        check_unused=not args.no_unused,
+        ignore_keys=ignore_keys,
+        ignore_paths=cfg.ignore_paths,
+        check_unused=check_unused,
     )
 
     if args.format == "json":
-        print(_format_json(report))
+        print(format_json(report))
     elif args.format == "github":
-        output = _format_github(report)
+        output = format_github(report)
         if output:
             print(output)
+    elif args.format == "sarif":
+        print(format_sarif(report))
     else:
-        print(_format_text(report))
+        print(format_text(report))
 
-    return 1 if report.has_failures(strict=args.strict) else 0
+    return 1 if report.has_failures(strict=strict) else 0
 
 
 def _cmd_scan(args: argparse.Namespace) -> int:
     root = Path(args.path).resolve()
-    refs = scan_directory(root)
+    cfg = load_config(root)
+    refs = scan_directory(root, ignore_paths=cfg.ignore_paths)
+
     if args.format == "json":
         payload = [
             {"key": r.key, "path": str(r.path), "line": r.line}
@@ -110,11 +96,17 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 
 def _cmd_sync(args: argparse.Namespace) -> int:
     root = Path(args.path).resolve()
-    example_path = Path(args.example).resolve() if args.example else (root / ".env.example")
+    cfg = load_config(root)
+    example_path = _resolve_optional_path(root, args.example, cfg.example_file) or (
+        root / ".env.example"
+    )
+    ignore_keys = cfg.ignore_keys | _parse_ignore(args.ignore)
+
     report = analyze_project(
         root=root,
         example_path=example_path,
-        ignore_keys=_parse_ignore(args.ignore),
+        ignore_keys=ignore_keys,
+        ignore_paths=cfg.ignore_paths,
         check_unused=False,
     )
     missing = sorted(
@@ -134,12 +126,31 @@ def _cmd_sync(args: argparse.Namespace) -> int:
             print(f"  {key}=")
         return 0
 
-    added = append_missing_keys(example_path, missing)
+    annotations: dict[str, list[str]] | None = None
+    if args.annotate:
+        annotations = {
+            key: [f"{ref.path}:{ref.line}" for ref in report.code_references.get(key, [])]
+            for key in missing
+        }
+
+    added = append_missing_keys(example_path, missing, annotations=annotations)
     print(f"Added {added} key(s) to {example_path}: {', '.join(missing)}")
     return 0
 
 
+def _cmd_init(args: argparse.Namespace) -> int:
+    root = Path(args.path).resolve()
+    target = root / ".envdrift.toml"
+    if target.exists() and not args.force:
+        print(f"{target} already exists (pass --force to overwrite).", file=sys.stderr)
+        return 1
+    target.write_text(_STARTER_CONFIG, encoding="utf-8")
+    print(f"Created {target}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
+    """Build the top-level CLI argument parser."""
     parser = argparse.ArgumentParser(
         prog="envdrift",
         description="Detect drift between .env, .env.example, and code references.",
@@ -155,13 +166,16 @@ def build_parser() -> argparse.ArgumentParser:
     check_p = subparsers.add_parser("check", help="Check project for env drift and leaks.")
     check_p.add_argument("path", nargs="?", default=".", help="Project root directory.")
     check_p.add_argument("--env", help="Path to .env file (default: <path>/.env).")
-    check_p.add_argument("--example", help="Path to .env.example file (default: <path>/.env.example).")
+    check_p.add_argument(
+        "--example",
+        help="Path to .env.example file (default: <path>/.env.example).",
+    )
     check_p.add_argument("--ignore", help="Comma-separated list of variable names to ignore.")
     check_p.add_argument("--no-unused", action="store_true", help="Skip unused_in_code warnings.")
     check_p.add_argument("--strict", action="store_true", help="Exit with code 1 on warnings too.")
     check_p.add_argument(
         "--format",
-        choices=("text", "json", "github"),
+        choices=("text", "json", "github", "sarif"),
         default="text",
         help="Output format.",
     )
@@ -177,12 +191,23 @@ def build_parser() -> argparse.ArgumentParser:
     sync_p.add_argument("--example", help="Path to .env.example file.")
     sync_p.add_argument("--ignore", help="Comma-separated list of variable names to ignore.")
     sync_p.add_argument("--dry-run", action="store_true", help="Show keys without modifying files.")
+    sync_p.add_argument(
+        "--annotate",
+        action="store_true",
+        help="Add comments showing where each synced variable is referenced.",
+    )
     sync_p.set_defaults(func=_cmd_sync)
+
+    init_p = subparsers.add_parser("init", help="Create a starter .envdrift.toml file.")
+    init_p.add_argument("path", nargs="?", default=".", help="Project root directory.")
+    init_p.add_argument("--force", action="store_true", help="Overwrite existing .envdrift.toml.")
+    init_p.set_defaults(func=_cmd_init)
 
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point returning process exit code."""
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))
